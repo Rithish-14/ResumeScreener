@@ -1,0 +1,5 @@
+{
+  "name": "AI Resume Screener",
+  "description": "Automated recruitment system that analyzes, filters, and ranks resumes based on job descriptions using AI.",
+  "requestFramePermissions": []
+}

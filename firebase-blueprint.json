@@ -1,0 +1,45 @@
+{
+  "entities": {
+    "Job": {
+      "title": "Job",
+      "description": "A job description to match resumes against.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string" }
+      },
+      "required": ["title", "description", "createdAt", "createdBy"]
+    },
+    "Resume": {
+      "title": "Resume",
+      "description": "A candidate's resume and its analysis.",
+      "type": "object",
+      "properties": {
+        "candidateName": { "type": "string" },
+        "email": { "type": "string" },
+        "fileName": { "type": "string" },
+        "rawText": { "type": "string" },
+        "skills": { "type": "array", "items": { "type": "string" } },
+        "experience": { "type": "string" },
+        "education": { "type": "string" },
+        "score": { "type": "number" },
+        "jobId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string" }
+      },
+      "required": ["fileName", "jobId", "createdAt", "createdBy"]
+    }
+  },
+  "firestore": {
+    "/jobs/{jobId}": {
+      "schema": "Job",
+      "description": "Collection of job descriptions."
+    },
+    "/resumes/{resumeId}": {
+      "schema": "Resume",
+      "description": "Collection of analyzed resumes."
+    }
+  }
+}

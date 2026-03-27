@@ -65,8 +65,11 @@ export default function App() {
   const [selectedJob, setSelectedJob] = useState<Job | null>(null);
   const [resumes, setResumes] = useState<Resume[]>([]);
   const [isAddingJob, setIsAddingJob] = useState(false);
+  const [isCommonUploadOpen, setIsCommonUploadOpen] = useState(false);
+  const [commonUploadJobId, setCommonUploadJobId] = useState<string>('');
   const [newJob, setNewJob] = useState({ title: '', description: '' });
   const [isUploading, setIsUploading] = useState(false);
+  const [jobSearchTerm, setJobSearchTerm] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
   const [sortBy, setSortBy] = useState<'score' | 'date'>('score');
 
@@ -110,21 +113,70 @@ export default function App() {
 
   // Resumes Listener
   useEffect(() => {
-    if (view !== 'hr' || !user || !selectedJob) {
+    if (!user || !selectedJob) {
       setResumes([]);
       return;
     }
-    const q = query(
-      collection(db, 'resumes'),
-      where('jobId', '==', selectedJob.id),
-      orderBy('score', 'desc')
-    );
+
+    let q;
+    if (view === 'hr') {
+      q = query(
+        collection(db, 'resumes'),
+        where('jobId', '==', selectedJob.id),
+        orderBy('score', 'desc')
+      );
+    } else if (view === 'candidate') {
+      q = query(
+        collection(db, 'resumes'),
+        where('jobId', '==', selectedJob.id),
+        where('createdBy', '==', user.uid)
+      );
+    } else {
+      setResumes([]);
+      return;
+    }
+
     const unsubscribe = onSnapshot(q, (snapshot) => {
       const resumeList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Resume));
       setResumes(resumeList);
     });
     return () => unsubscribe();
   }, [user, selectedJob, view]);
+
+  // Cleanup old resumes (older than 3 months)
+  useEffect(() => {
+    if (view !== 'hr' || !user) return;
+
+    const cleanupOldResumes = async () => {
+      try {
+        const threeMonthsAgo = new Date();
+        threeMonthsAgo.setMonth(threeMonthsAgo.getMonth() - 3);
+        const threeMonthsAgoTimestamp = Timestamp.fromDate(threeMonthsAgo);
+
+        const q = query(
+          collection(db, 'resumes'),
+          where('createdAt', '<', threeMonthsAgoTimestamp)
+        );
+
+        const snapshot = await getDocs(q);
+        if (snapshot.empty) return;
+
+        const batch = writeBatch(db);
+        snapshot.docs.forEach((doc) => {
+          batch.delete(doc.ref);
+        });
+
+        await batch.commit();
+        if (snapshot.size > 0) {
+          toast.info(`Cleaned up ${snapshot.size} resumes older than 3 months.`);
+        }
+      } catch (error) {
+        console.error('Error cleaning up old resumes:', error);
+      }
+    };
+
+    cleanupOldResumes();
+  }, [view, user]);
 
   const handleAddJob = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -376,7 +428,7 @@ export default function App() {
         </div>
 
         {view === 'hr' && (
-          <div className="p-4">
+          <div className="p-4 space-y-2">
             <button 
               onClick={() => setIsAddingJob(true)}
               className="w-full flex items-center justify-center gap-2 bg-blue-600 text-white font-medium py-2 px-4 rounded-lg hover:bg-blue-700 transition-all shadow-sm"
@@ -384,11 +436,21 @@ export default function App() {
               <Plus className="w-4 h-4" />
               New Job Description
             </button>
+            <button 
+              onClick={() => {
+                if (selectedJob) setCommonUploadJobId(selectedJob.id);
+                setIsCommonUploadOpen(true);
+              }}
+              className="w-full flex items-center justify-center gap-2 bg-white border border-blue-200 text-blue-600 font-medium py-2 px-4 rounded-lg hover:bg-blue-50 transition-all shadow-sm"
+            >
+              <Upload className="w-4 h-4" />
+              Resume Upload
+            </button>
           </div>
         )}
 
         {view === 'candidate' && (
-          <div className="p-4">
+          <div className="p-4 space-y-4">
             <button 
               onClick={() => setView('landing')}
               className="w-full flex items-center justify-center gap-2 bg-neutral-100 text-neutral-600 font-medium py-2 px-4 rounded-lg hover:bg-neutral-200 transition-all"
@@ -396,11 +458,23 @@ export default function App() {
               <ChevronRight className="w-4 h-4 rotate-180" />
               Back to Home
             </button>
+            <div className="relative">
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-neutral-400" />
+              <input 
+                type="text" 
+                placeholder="Search roles..." 
+                value={jobSearchTerm}
+                onChange={(e) => setJobSearchTerm(e.target.value)}
+                className="w-full pl-10 pr-4 py-2 bg-neutral-50 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-emerald-500 transition-all"
+              />
+            </div>
           </div>
         )}
 
         <div className="flex-1 overflow-y-auto p-2 space-y-1">
-          {jobs.map(job => (
+          {jobs
+            .filter(job => job.title.toLowerCase().includes(jobSearchTerm.toLowerCase()))
+            .map(job => (
             <div key={job.id} className="group relative">
               <button
                 onClick={() => setSelectedJob(job)}
@@ -500,44 +574,22 @@ export default function App() {
             <div className="flex-1 overflow-y-auto p-6">
               {view === 'hr' ? (
                 <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                  {/* Upload Section */}
+                  {/* Left Column: Job Details */}
                   <div className="lg:col-span-1 space-y-6">
-                    <div 
-                      {...getRootProps()} 
-                      className={cn(
-                        "border-2 border-dashed rounded-2xl p-8 text-center transition-all cursor-pointer flex flex-col items-center justify-center gap-4 min-h-[300px]",
-                        isDragActive ? "border-blue-500 bg-blue-50" : "border-neutral-200 hover:border-blue-400 hover:bg-neutral-50",
-                        isUploading && "opacity-50 cursor-not-allowed"
-                      )}
-                    >
-                      <input {...getInputProps()} />
-                      <div className="w-16 h-16 bg-blue-100 rounded-full flex items-center justify-center">
-                        {isUploading ? (
-                          <Loader2 className="w-8 h-8 text-blue-600 animate-spin" />
-                        ) : (
-                          <Upload className="w-8 h-8 text-blue-600" />
-                        )}
-                      </div>
-                      <div>
-                        <h3 className="font-bold text-neutral-900">Upload Resumes</h3>
-                        <p className="text-sm text-neutral-500 mt-1">Drag and drop PDF or DOCX files here</p>
-                      </div>
-                      <div className="flex gap-2">
-                        <span className="text-[10px] uppercase tracking-wider font-bold px-2 py-1 bg-neutral-200 rounded text-neutral-600">PDF</span>
-                        <span className="text-[10px] uppercase tracking-wider font-bold px-2 py-1 bg-neutral-200 rounded text-neutral-600">DOCX</span>
-                      </div>
-                    </div>
-
-                    <div className="bg-white rounded-2xl border border-neutral-200 p-6">
-                      <h3 className="font-bold text-neutral-900 mb-4">Job Details</h3>
+                    {/* Job Details Section */}
+                    <div className="bg-white rounded-2xl border border-neutral-200 p-6 shadow-sm">
+                      <h3 className="font-bold text-neutral-900 mb-4 flex items-center gap-2">
+                        <FileText className="w-4 h-4 text-blue-600" />
+                        Job Details
+                      </h3>
                       <div className="space-y-4">
                         <div>
                           <label className="text-xs font-bold text-neutral-400 uppercase tracking-wider">Title</label>
-                          <div className="text-neutral-700 font-medium">{selectedJob.title}</div>
+                          <div className="text-neutral-700 font-bold text-lg">{selectedJob.title}</div>
                         </div>
                         <div>
                           <label className="text-xs font-bold text-neutral-400 uppercase tracking-wider">Description</label>
-                          <div className="text-neutral-600 text-sm whitespace-pre-wrap mt-1 max-h-48 overflow-y-auto pr-2">
+                          <div className="text-neutral-600 text-sm whitespace-pre-wrap mt-1 max-h-[40vh] overflow-y-auto pr-2 custom-scrollbar">
                             {selectedJob.description}
                           </div>
                         </div>
@@ -654,33 +706,51 @@ export default function App() {
                     className="bg-white rounded-3xl border border-neutral-200 p-8 shadow-sm text-center"
                   >
                     <div className="max-w-md mx-auto">
-                      <div className="w-16 h-16 bg-emerald-100 rounded-2xl flex items-center justify-center mx-auto mb-6">
-                        <Upload className="w-8 h-8 text-emerald-600" />
-                      </div>
-                      <h3 className="text-2xl font-bold text-neutral-900 mb-2">Apply for this Position</h3>
-                      <p className="text-neutral-500 mb-8">Upload your resume (PDF or DOCX) to see how well you match this role. Our AI will analyze your skills and experience instantly.</p>
-                      
-                      <div 
-                        {...getRootProps()} 
-                        className={cn(
-                          "border-2 border-dashed rounded-2xl p-12 transition-all cursor-pointer flex flex-col items-center justify-center gap-4",
-                          isDragActive ? "border-emerald-500 bg-emerald-50" : "border-neutral-200 hover:border-emerald-400 hover:bg-neutral-50",
-                          isUploading && "opacity-50 cursor-not-allowed"
-                        )}
-                      >
-                        <input {...getInputProps()} />
-                        {isUploading ? (
-                          <div className="flex flex-col items-center gap-4">
-                            <Loader2 className="w-10 h-10 text-emerald-600 animate-spin" />
-                            <p className="text-emerald-600 font-semibold">Analyzing your resume...</p>
+                      {resumes.length > 0 ? (
+                        <div className="py-8">
+                          <div className="w-20 h-20 bg-emerald-100 rounded-full flex items-center justify-center mx-auto mb-6">
+                            <CheckCircle2 className="w-10 h-10 text-emerald-600" />
                           </div>
-                        ) : (
-                          <>
-                            <p className="text-neutral-600 font-medium">Click to upload or drag and drop</p>
-                            <p className="text-xs text-neutral-400">PDF or DOCX (Max 10MB)</p>
-                          </>
-                        )}
-                      </div>
+                          <h3 className="text-3xl font-black text-neutral-900 mb-2">Applied Successfully!</h3>
+                          <p className="text-neutral-500 mb-6 font-medium">
+                            You have already submitted your application for this position. Our hiring team will review your profile and contact you if there's a match.
+                          </p>
+                          <div className="inline-flex items-center gap-2 px-4 py-2 bg-emerald-50 text-emerald-700 rounded-full text-sm font-bold border border-emerald-100">
+                            <FileText className="w-4 h-4" />
+                            {resumes[0].fileName}
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="w-16 h-16 bg-emerald-100 rounded-2xl flex items-center justify-center mx-auto mb-6">
+                            <Upload className="w-8 h-8 text-emerald-600" />
+                          </div>
+                          <h3 className="text-2xl font-bold text-neutral-900 mb-2">Apply for this Position</h3>
+                          <p className="text-neutral-500 mb-8">Upload your resume (PDF or DOCX) to apply for this role. Our team will review your application and get back to you.</p>
+                          
+                          <div 
+                            {...getRootProps()} 
+                            className={cn(
+                              "border-2 border-dashed rounded-2xl p-12 transition-all cursor-pointer flex flex-col items-center justify-center gap-4",
+                              isDragActive ? "border-emerald-500 bg-emerald-50" : "border-neutral-200 hover:border-emerald-400 hover:bg-neutral-50",
+                              isUploading && "opacity-50 cursor-not-allowed"
+                            )}
+                          >
+                            <input {...getInputProps()} />
+                            {isUploading ? (
+                              <div className="flex flex-col items-center gap-4">
+                                <Loader2 className="w-10 h-10 text-emerald-600 animate-spin" />
+                                <p className="text-emerald-600 font-semibold">Processing your application...</p>
+                              </div>
+                            ) : (
+                              <>
+                                <p className="text-neutral-600 font-medium">Click to upload or drag and drop</p>
+                                <p className="text-xs text-neutral-400">PDF or DOCX (Max 10MB)</p>
+                              </>
+                            )}
+                          </div>
+                        </>
+                      )}
                     </div>
                   </motion.div>
                 </div>
@@ -755,6 +825,104 @@ export default function App() {
                   </button>
                 </div>
               </form>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Common Upload Modal */}
+      <AnimatePresence>
+        {isCommonUploadOpen && (
+          <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+            <motion.div 
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              className="bg-white rounded-3xl shadow-2xl max-w-2xl w-full p-8"
+            >
+              <div className="flex items-center justify-between mb-6">
+                <h3 className="text-2xl font-bold text-neutral-900">Resume Upload</h3>
+                <button onClick={() => setIsCommonUploadOpen(false)} className="text-neutral-400 hover:text-neutral-600">
+                  <Plus className="w-6 h-6 rotate-45" />
+                </button>
+              </div>
+              
+              <div className="space-y-6">
+                <div>
+                  <label className="block text-sm font-bold text-neutral-700 mb-2">Select Target Job</label>
+                  <select 
+                    value={commonUploadJobId}
+                    onChange={(e) => setCommonUploadJobId(e.target.value)}
+                    className="w-full px-4 py-3 bg-neutral-50 border border-neutral-200 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all"
+                  >
+                    <option value="">-- Select a Job --</option>
+                    {jobs.map(job => (
+                      <option key={job.id} value={job.id}>{job.title}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div 
+                  {...useDropzone({
+                    onDrop: async (files) => {
+                      const targetJob = jobs.find(j => j.id === commonUploadJobId);
+                      if (!targetJob) {
+                        toast.error('Please select a job first');
+                        return;
+                      }
+                      
+                      setIsUploading(true);
+                      const uploadToast = toast.loading(`Processing ${files.length} resumes...`);
+                      try {
+                        for (const file of files) {
+                          const text = await extractText(file);
+                          const analysis = await analyzeResume(text, targetJob.description);
+                          await addDoc(collection(db, 'resumes'), {
+                            ...analysis,
+                            fileName: file.name,
+                            jobId: targetJob.id,
+                            createdAt: Timestamp.now(),
+                            createdBy: user?.uid || 'anonymous'
+                          });
+                        }
+                        toast.success('All resumes processed successfully', { id: uploadToast });
+                        setIsCommonUploadOpen(false);
+                      } catch (error: any) {
+                        toast.error(error.message || 'Failed to process resumes', { id: uploadToast });
+                      } finally {
+                        setIsUploading(false);
+                      }
+                    },
+                    accept: {
+                      'application/pdf': ['.pdf'],
+                      'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx']
+                    },
+                    disabled: isUploading || !commonUploadJobId
+                  }).getRootProps()}
+                  className={cn(
+                    "border-2 border-dashed rounded-2xl p-12 text-center transition-all cursor-pointer flex flex-col items-center justify-center gap-4",
+                    !commonUploadJobId ? "opacity-40 cursor-not-allowed bg-neutral-50 border-neutral-200" : "border-blue-200 hover:border-blue-400 hover:bg-blue-50",
+                    isUploading && "opacity-50 cursor-not-allowed"
+                  )}
+                >
+                  <input {...useDropzone({ onDrop: () => {} }).getInputProps()} />
+                  <div className="w-16 h-16 bg-blue-100 rounded-full flex items-center justify-center">
+                    {isUploading ? (
+                      <Loader2 className="w-8 h-8 text-blue-600 animate-spin" />
+                    ) : (
+                      <Upload className="w-8 h-8 text-blue-600" />
+                    )}
+                  </div>
+                  <div>
+                    <h4 className="font-bold text-neutral-900">
+                      {commonUploadJobId ? 'Ready to Upload' : 'Select a Job First'}
+                    </h4>
+                    <p className="text-sm text-neutral-500 mt-1">
+                      {commonUploadJobId ? 'Drag and drop resumes here' : 'You must choose which role these resumes are for'}
+                    </p>
+                  </div>
+                </div>
+              </div>
             </motion.div>
           </div>
         )}

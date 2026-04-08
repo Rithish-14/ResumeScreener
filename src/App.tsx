@@ -15,7 +15,7 @@ import {
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { auth, db, signInWithGoogle, logOut } from './lib/firebase';
 import { extractText } from './lib/parser';
-import { analyzeResume, ResumeAnalysis } from './lib/ai';
+import { analyzeResume, ResumeAnalysis, getCareerCoachAdvice, CareerAdvice } from './lib/ai';
 import { 
   Upload, 
   FileText, 
@@ -29,7 +29,15 @@ import {
   AlertCircle,
   Loader2,
   Filter,
-  ArrowUpDown
+  ArrowUpDown,
+  MapPin,
+  Clock,
+  DollarSign,
+  Sparkles,
+  BookOpen,
+  Youtube,
+  ExternalLink,
+  GraduationCap
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useDropzone } from 'react-dropzone';
@@ -42,10 +50,67 @@ function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
+enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId: string | undefined;
+    email: string | null | undefined;
+    emailVerified: boolean | undefined;
+    isAnonymous: boolean | undefined;
+    tenantId: string | null | undefined;
+    providerInfo: {
+      providerId: string;
+      displayName: string | null;
+      email: string | null;
+      photoUrl: string | null;
+    }[];
+  }
+}
+
+function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo: auth.currentUser?.providerData.map(provider => ({
+        providerId: provider.providerId,
+        displayName: provider.displayName,
+        email: provider.email,
+        photoUrl: provider.photoURL
+      })) || []
+    },
+    operationType,
+    path
+  };
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  return errInfo;
+}
+
 interface Job {
   id: string;
   title: string;
   description: string;
+  type: 'Full-Time' | 'Internship';
+  stipend?: string;
+  duration?: string;
+  location?: string;
+  eligibility?: string;
+  skillsRequired?: string[];
   createdAt: any;
   createdBy: string;
 }
@@ -60,23 +125,118 @@ interface Resume extends ResumeAnalysis {
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
-  const [view, setView] = useState<'landing' | 'hr' | 'candidate'>('landing');
+  const [isAuthReady, setIsAuthReady] = useState(false);
+  const [view, setView] = useState<'landing' | 'hr' | 'candidate'>(() => {
+    const saved = localStorage.getItem('recruitai_view');
+    return (saved as any) || 'landing';
+  });
   const [jobs, setJobs] = useState<Job[]>([]);
   const [selectedJob, setSelectedJob] = useState<Job | null>(null);
   const [resumes, setResumes] = useState<Resume[]>([]);
   const [isAddingJob, setIsAddingJob] = useState(false);
   const [isCommonUploadOpen, setIsCommonUploadOpen] = useState(false);
   const [commonUploadJobId, setCommonUploadJobId] = useState<string>('');
-  const [newJob, setNewJob] = useState({ title: '', description: '' });
+  const [newJob, setNewJob] = useState<{ 
+    title: string; 
+    description: string; 
+    type: 'Full-Time' | 'Internship';
+    stipend?: string;
+    duration?: string;
+    location?: string;
+    eligibility?: string;
+    skillsRequired?: string[];
+  }>({ 
+    title: '', 
+    description: '', 
+    type: 'Full-Time',
+    stipend: '',
+    duration: '',
+    location: '',
+    eligibility: '',
+    skillsRequired: []
+  });
+  const [activePortal, setActivePortal] = useState<'Jobs' | 'Internships'>(() => {
+    const saved = localStorage.getItem('recruitai_portal');
+    return (saved as any) || 'Jobs';
+  });
   const [isUploading, setIsUploading] = useState(false);
   const [jobSearchTerm, setJobSearchTerm] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
   const [sortBy, setSortBy] = useState<'score' | 'date'>('score');
+  const [careerAdvice, setCareerAdvice] = useState<CareerAdvice[]>([]);
+  const [isCoachLoading, setIsCoachLoading] = useState(false);
+  const [showCoach, setShowCoach] = useState(false);
+
+  // Persistence Effects
+  useEffect(() => {
+    localStorage.setItem('recruitai_view', view);
+  }, [view]);
+
+  useEffect(() => {
+    localStorage.setItem('recruitai_portal', activePortal);
+  }, [activePortal]);
+
+  // Ensure selectedJob matches active portal and exists in jobs list
+  useEffect(() => {
+    if (selectedJob && jobs.length > 0) {
+      const jobInList = jobs.find(j => j.id === selectedJob.id);
+      const jobType = selectedJob.type || 'Full-Time';
+      const matchesPortal = activePortal === 'Jobs' 
+        ? jobType === 'Full-Time' 
+        : jobType === 'Internship';
+      
+      if (!jobInList || !matchesPortal) {
+        const firstInPortal = jobs.find(j => {
+          const t = j.type || 'Full-Time';
+          return activePortal === 'Jobs' ? t === 'Full-Time' : t === 'Internship';
+        });
+        setSelectedJob(firstInPortal || null);
+      }
+    } else if (!selectedJob && jobs.length > 0) {
+      const firstInPortal = jobs.find(j => {
+        const t = j.type || 'Full-Time';
+        return activePortal === 'Jobs' ? t === 'Full-Time' : t === 'Internship';
+      });
+      if (firstInPortal) {
+        setSelectedJob(firstInPortal);
+      }
+    }
+  }, [activePortal, jobs, selectedJob]);
+
+  const [isLoggingIn, setIsLoggingIn] = useState(false);
+
+  const handleLogin = async () => {
+    console.log('handleLogin called');
+    setIsLoggingIn(true);
+    try {
+      await signInWithGoogle();
+      console.log('Login success');
+      toast.success('Successfully logged in');
+    } catch (error: any) {
+      console.error('Login error:', error);
+      toast.error('Failed to login. Please try again.');
+    } finally {
+      setIsLoggingIn(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await logOut();
+      setView('landing');
+      toast.success('Logged out successfully');
+    } catch (error: any) {
+      console.error('Logout error:', error);
+      toast.error('Failed to logout');
+    }
+  };
 
   // Auth Listener
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (u) => {
+      console.log('Auth state changed:', u ? u.email : 'null');
       setUser(u);
+      setIsAuthReady(true);
     });
     return () => unsubscribe();
   }, []);
@@ -104,12 +264,11 @@ export default function App() {
     const unsubscribe = onSnapshot(q, (snapshot) => {
       const jobList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Job));
       setJobs(jobList);
-      if (jobList.length > 0 && !selectedJob) {
-        setSelectedJob(jobList[0]);
-      }
+    }, (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'jobs');
     });
     return () => unsubscribe();
-  }, [user, view, selectedJob]);
+  }, [user, view]);
 
   // Resumes Listener
   useEffect(() => {
@@ -139,11 +298,13 @@ export default function App() {
     const unsubscribe = onSnapshot(q, (snapshot) => {
       const resumeList = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Resume));
       setResumes(resumeList);
+    }, (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'resumes');
     });
     return () => unsubscribe();
   }, [user, selectedJob, view]);
 
-  // Cleanup old resumes (older than 3 months)
+  // Resume Cleanup Effect
   useEffect(() => {
     if (view !== 'hr' || !user) return;
 
@@ -161,14 +322,18 @@ export default function App() {
         const snapshot = await getDocs(q);
         if (snapshot.empty) return;
 
-        const batch = writeBatch(db);
-        snapshot.docs.forEach((doc) => {
-          batch.delete(doc.ref);
-        });
+        let cleanedCount = 0;
+        for (const resumeDoc of snapshot.docs) {
+          try {
+            await deleteDoc(resumeDoc.ref);
+            cleanedCount++;
+          } catch (error) {
+            // Skip if no permission
+          }
+        }
 
-        await batch.commit();
-        if (snapshot.size > 0) {
-          toast.info(`Cleaned up ${snapshot.size} resumes older than 3 months.`);
+        if (cleanedCount > 0) {
+          toast.info(`Cleaned up ${cleanedCount} old resumes.`);
         }
       } catch (error) {
         console.error('Error cleaning up old resumes:', error);
@@ -187,10 +352,20 @@ export default function App() {
         createdAt: Timestamp.now(),
         createdBy: user.uid
       });
-      setNewJob({ title: '', description: '' });
+      setNewJob({ 
+        title: '', 
+        description: '', 
+        type: 'Full-Time',
+        stipend: '',
+        duration: '',
+        location: '',
+        eligibility: '',
+        skillsRequired: []
+      });
       setIsAddingJob(false);
       toast.success('Job description added successfully');
     } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, 'jobs');
       toast.error('Failed to add job');
     }
   };
@@ -239,7 +414,26 @@ export default function App() {
       await deleteDoc(doc(db, 'resumes', id));
       toast.success('Resume deleted');
     } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `resumes/${id}`);
       toast.error('Failed to delete resume');
+    }
+  };
+
+  const handleGetAdvice = async () => {
+    if (resumes.length === 0 || !selectedJob) return;
+    setIsCoachLoading(true);
+    try {
+      const advice = await getCareerCoachAdvice(
+        resumes[0].missingSkills || [],
+        resumes[0].skills || [],
+        selectedJob.title
+      );
+      setCareerAdvice(advice);
+      setShowCoach(true);
+    } catch (error) {
+      toast.error('Failed to get career advice');
+    } finally {
+      setIsCoachLoading(false);
     }
   };
 
@@ -249,11 +443,8 @@ export default function App() {
     
     try {
       const batch = writeBatch(db);
-      
-      // Delete the job
       batch.delete(doc(db, 'jobs', jobId));
       
-      // Find and delete associated resumes
       const resumesQuery = query(collection(db, 'resumes'), where('jobId', '==', jobId));
       const resumesSnapshot = await getDocs(resumesQuery);
       resumesSnapshot.forEach((resumeDoc) => {
@@ -267,10 +458,54 @@ export default function App() {
       }
       toast.success('Job and associated resumes deleted successfully');
     } catch (error) {
-      console.error("Delete error:", error);
+      handleFirestoreError(error, OperationType.WRITE, `jobs/${jobId} (batch)`);
       toast.error('Failed to delete job');
     }
   };
+
+  const handleCommonUpload = async (acceptedFiles: File[]) => {
+    if (!commonUploadJobId) {
+      toast.error('Please select a job role');
+      return;
+    }
+
+    const targetJob = jobs.find(j => j.id === commonUploadJobId);
+    if (!targetJob) return;
+
+    setIsUploading(true);
+    const uploadToast = toast.loading(`Processing ${acceptedFiles.length} resumes...`);
+
+    try {
+      for (const file of acceptedFiles) {
+        const text = await extractText(file);
+        const analysis = await analyzeResume(text, targetJob.description);
+        
+        await addDoc(collection(db, 'resumes'), {
+          ...analysis,
+          fileName: file.name,
+          jobId: targetJob.id,
+          createdAt: Timestamp.now(),
+          createdBy: user?.uid || 'anonymous'
+        });
+      }
+      toast.success('Resumes uploaded and analyzed successfully', { id: uploadToast });
+      setIsCommonUploadOpen(false);
+      setCommonUploadJobId('');
+    } catch (error: any) {
+      toast.error(error.message || 'Failed to process resumes', { id: uploadToast });
+    } finally {
+      setIsUploading(false);
+    }
+  };
+
+  const { getRootProps: getCommonRootProps, getInputProps: getCommonInputProps, isDragActive: isCommonDragActive } = useDropzone({ 
+    onDrop: handleCommonUpload,
+    accept: {
+      'application/pdf': ['.pdf'],
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx']
+    },
+    disabled: isUploading || !commonUploadJobId
+  });
 
   const filteredResumes = resumes
     .filter(r => 
@@ -281,6 +516,14 @@ export default function App() {
       if (sortBy === 'score') return b.score - a.score;
       return b.createdAt.toMillis() - a.createdAt.toMillis();
     });
+
+  if (!isAuthReady) {
+    return (
+      <div className="min-h-screen bg-neutral-50 flex items-center justify-center">
+        <Loader2 className="w-10 h-10 text-blue-600 animate-spin" />
+      </div>
+    );
+  }
 
   if (view === 'landing') {
     return (
@@ -312,7 +555,10 @@ export default function App() {
               <h2 className="text-2xl font-bold text-neutral-900 mb-4">HR Portal</h2>
               <p className="text-neutral-500 mb-8 flex-1">Post jobs, analyze resumes, and find the best talent with AI-powered ranking.</p>
               <button 
-                onClick={() => setView('hr')}
+                onClick={() => {
+                  setActivePortal('Jobs');
+                  setView('hr');
+                }}
                 className="w-full bg-blue-600 text-white font-bold py-4 px-6 rounded-2xl hover:bg-blue-700 transition-all shadow-lg shadow-blue-100 active:scale-95"
               >
                 {user ? 'Enter HR Portal' : 'Login as HR'}
@@ -330,12 +576,28 @@ export default function App() {
               </div>
               <h2 className="text-2xl font-bold text-neutral-900 mb-4">Candidate Portal</h2>
               <p className="text-neutral-500 mb-8 flex-1">Discover opportunities and apply to positions that match your skills perfectly.</p>
-              <button 
-                onClick={() => setView('candidate')}
-                className="w-full bg-emerald-600 text-white font-bold py-4 px-6 rounded-2xl hover:bg-emerald-700 transition-all shadow-lg shadow-emerald-100 active:scale-95"
-              >
-                {user ? 'Enter Candidate Portal' : 'Login as Candidate'}
-              </button>
+              <div className="flex flex-col w-full gap-3">
+                <button 
+                  onClick={() => {
+                    setActivePortal('Jobs');
+                    setView('candidate');
+                  }}
+                  className="w-full bg-emerald-600 text-white font-bold py-4 px-6 rounded-2xl hover:bg-emerald-700 transition-all shadow-lg shadow-emerald-100 active:scale-95 flex items-center justify-center gap-2"
+                >
+                  <Search className="w-5 h-5" />
+                  Find Jobs
+                </button>
+                <button 
+                  onClick={() => {
+                    setActivePortal('Internships');
+                    setView('candidate');
+                  }}
+                  className="w-full bg-purple-600 text-white font-bold py-4 px-6 rounded-2xl hover:bg-purple-700 transition-all shadow-lg shadow-purple-100 active:scale-95 flex items-center justify-center gap-2"
+                >
+                  <Clock className="w-5 h-5" />
+                  Find Internships
+                </button>
+              </div>
             </motion.div>
           </div>
           
@@ -348,6 +610,7 @@ export default function App() {
   if (view === 'hr' && !user) {
     return (
       <div className="min-h-screen bg-neutral-50 flex items-center justify-center p-4">
+        <Toaster position="top-right" richColors />
         <motion.div 
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
@@ -359,11 +622,16 @@ export default function App() {
           <h1 className="text-3xl font-bold text-neutral-900 mb-2">HR Login</h1>
           <p className="text-neutral-500 mb-10">Sign in to manage your recruitment pipeline.</p>
           <button 
-            onClick={signInWithGoogle}
-            className="w-full flex items-center justify-center gap-4 bg-white border-2 border-neutral-100 text-neutral-700 font-bold py-4 px-4 rounded-2xl hover:bg-neutral-50 hover:border-neutral-200 transition-all shadow-sm active:scale-95"
+            onClick={handleLogin}
+            disabled={isLoggingIn}
+            className="w-full flex items-center justify-center gap-4 bg-white border-2 border-neutral-100 text-neutral-700 font-bold py-4 px-4 rounded-2xl hover:bg-neutral-50 hover:border-neutral-200 transition-all shadow-sm active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            <img src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/pjax/google.png" alt="Google" className="w-6 h-6" />
-            Continue with Google
+            {isLoggingIn ? (
+              <Loader2 className="w-6 h-6 animate-spin text-blue-600" />
+            ) : (
+              <img src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/pjax/google.png" alt="Google" className="w-6 h-6" />
+            )}
+            {isLoggingIn ? 'Signing in...' : 'Continue with Google'}
           </button>
           <button 
             onClick={() => setView('landing')}
@@ -380,6 +648,7 @@ export default function App() {
   if (view === 'candidate' && !user) {
     return (
       <div className="min-h-screen bg-neutral-50 flex items-center justify-center p-4">
+        <Toaster position="top-right" richColors />
         <motion.div 
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
@@ -391,11 +660,16 @@ export default function App() {
           <h1 className="text-3xl font-bold text-neutral-900 mb-2">Candidate Login</h1>
           <p className="text-neutral-500 mb-10">Sign in to browse jobs and track your applications.</p>
           <button 
-            onClick={signInWithGoogle}
-            className="w-full flex items-center justify-center gap-4 bg-white border-2 border-neutral-100 text-neutral-700 font-bold py-4 px-4 rounded-2xl hover:bg-neutral-50 hover:border-neutral-200 transition-all shadow-sm active:scale-95"
+            onClick={handleLogin}
+            disabled={isLoggingIn}
+            className="w-full flex items-center justify-center gap-4 bg-white border-2 border-neutral-100 text-neutral-700 font-bold py-4 px-4 rounded-2xl hover:bg-neutral-50 hover:border-neutral-200 transition-all shadow-sm active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            <img src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/pjax/google.png" alt="Google" className="w-6 h-6" />
-            Continue with Google
+            {isLoggingIn ? (
+              <Loader2 className="w-6 h-6 animate-spin text-emerald-600" />
+            ) : (
+              <img src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/pjax/google.png" alt="Google" className="w-6 h-6" />
+            )}
+            {isLoggingIn ? 'Signing in...' : 'Continue with Google'}
           </button>
           <button 
             onClick={() => setView('landing')}
@@ -413,44 +687,52 @@ export default function App() {
     <div className="min-h-screen bg-neutral-50 flex flex-col md:flex-row">
       <Toaster position="top-right" richColors />
       
-      {/* Sidebar - Jobs List */}
+      {/* Sidebar */}
       <aside className="w-full md:w-80 bg-white border-r border-neutral-200 flex flex-col h-screen sticky top-0">
-        <div className="p-6 border-bottom border-neutral-100 flex items-center justify-between">
+        <div className="p-6 border-b border-neutral-100 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <div className="w-8 h-8 bg-blue-600 rounded-lg flex items-center justify-center">
               <FileText className="text-white w-5 h-5" />
             </div>
-            <span className="font-bold text-neutral-900">Screener</span>
+            <span className="font-bold text-neutral-900">RecruitAI</span>
           </div>
-          <button onClick={() => { logOut(); setView('landing'); }} className="text-neutral-400 hover:text-red-500 transition-colors">
+          <button onClick={handleLogout} className="text-neutral-400 hover:text-red-500 transition-colors">
             <LogOut className="w-5 h-5" />
           </button>
         </div>
 
-        {view === 'hr' && (
-          <div className="p-4 space-y-2">
-            <button 
-              onClick={() => setIsAddingJob(true)}
-              className="w-full flex items-center justify-center gap-2 bg-blue-600 text-white font-medium py-2 px-4 rounded-lg hover:bg-blue-700 transition-all shadow-sm"
-            >
-              <Plus className="w-4 h-4" />
-              New Job Description
-            </button>
-            <button 
-              onClick={() => {
-                if (selectedJob) setCommonUploadJobId(selectedJob.id);
-                setIsCommonUploadOpen(true);
-              }}
-              className="w-full flex items-center justify-center gap-2 bg-white border border-blue-200 text-blue-600 font-medium py-2 px-4 rounded-lg hover:bg-blue-50 transition-all shadow-sm"
-            >
-              <Upload className="w-4 h-4" />
-              Resume Upload
-            </button>
-          </div>
-        )}
-
-        {view === 'candidate' && (
-          <div className="p-4 space-y-4">
+        <div className="p-4 space-y-4">
+          {view === 'hr' ? (
+            <>
+              <button 
+                onClick={() => {
+                  setNewJob(prev => ({ ...prev, type: activePortal === 'Jobs' ? 'Full-Time' : 'Internship' }));
+                  setIsAddingJob(true);
+                }}
+                className={cn(
+                  "w-full flex items-center justify-center gap-2 font-bold py-3 px-4 rounded-xl transition-all shadow-lg active:scale-95",
+                  activePortal === 'Jobs' 
+                    ? "bg-blue-600 text-white hover:bg-blue-700 shadow-blue-100" 
+                    : "bg-purple-600 text-white hover:bg-purple-700 shadow-purple-100"
+                )}
+              >
+                <Plus className="w-5 h-5" />
+                {activePortal === 'Jobs' ? 'New Job Description' : 'New Internship Description'}
+              </button>
+              <button 
+                onClick={() => setIsCommonUploadOpen(true)}
+                className={cn(
+                  "w-full flex items-center justify-center gap-2 bg-white border-2 font-bold py-3 px-4 rounded-xl transition-all active:scale-95",
+                  activePortal === 'Jobs' 
+                    ? "border-blue-50 text-blue-600 hover:bg-blue-50" 
+                    : "border-purple-50 text-purple-600 hover:bg-purple-50"
+                )}
+              >
+                <Upload className="w-5 h-5" />
+                Resume Upload
+              </button>
+            </>
+          ) : (
             <button 
               onClick={() => setView('landing')}
               className="w-full flex items-center justify-center gap-2 bg-neutral-100 text-neutral-600 font-medium py-2 px-4 rounded-lg hover:bg-neutral-200 transition-all"
@@ -458,49 +740,88 @@ export default function App() {
               <ChevronRight className="w-4 h-4 rotate-180" />
               Back to Home
             </button>
-            <div className="relative">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-neutral-400" />
-              <input 
-                type="text" 
-                placeholder="Search roles..." 
-                value={jobSearchTerm}
-                onChange={(e) => setJobSearchTerm(e.target.value)}
-                className="w-full pl-10 pr-4 py-2 bg-neutral-50 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-emerald-500 transition-all"
-              />
-            </div>
-          </div>
-        )}
+          )}
 
-        <div className="flex-1 overflow-y-auto p-2 space-y-1">
-          {jobs
-            .filter(job => job.title.toLowerCase().includes(jobSearchTerm.toLowerCase()))
-            .map(job => (
-            <div key={job.id} className="group relative">
+          <div className="flex gap-2 p-1 bg-neutral-100 rounded-xl">
+            {['Jobs', 'Internships'].map((portal) => (
               <button
-                onClick={() => setSelectedJob(job)}
+                key={portal}
+                onClick={() => setActivePortal(portal as any)}
                 className={cn(
-                  "w-full text-left p-3 rounded-xl transition-all pr-10",
-                  selectedJob?.id === job.id 
-                    ? "bg-blue-50 text-blue-700" 
-                    : "text-neutral-600 hover:bg-neutral-100"
+                  "flex-1 py-1.5 text-xs font-bold rounded-lg transition-all",
+                  activePortal === portal 
+                    ? portal === 'Jobs' 
+                      ? "bg-white text-blue-600 shadow-sm" 
+                      : "bg-white text-purple-600 shadow-sm"
+                    : "text-neutral-500 hover:text-neutral-700"
                 )}
               >
-                <div className="font-semibold truncate">{job.title}</div>
-                <div className="text-xs opacity-60 truncate">
-                  {new Date(job.createdAt.toMillis()).toLocaleDateString()}
-                </div>
-                {selectedJob?.id === job.id && (
-                  <div className={cn(
-                    "absolute top-1/2 -translate-y-1/2 w-1.5 h-1.5 rounded-full",
-                    view === 'hr' ? "right-10 bg-blue-600" : "right-4 bg-emerald-600"
-                  )} />
-                )}
+                {portal}
               </button>
+            ))}
+          </div>
+
+          <div className="relative">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-neutral-400" />
+            <input 
+              type="text" 
+              placeholder="Search roles..." 
+              value={jobSearchTerm}
+              onChange={(e) => setJobSearchTerm(e.target.value)}
+              className="w-full pl-10 pr-4 py-2 bg-neutral-50 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 transition-all"
+            />
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-4 space-y-2 custom-scrollbar">
+          {jobs
+            .filter(job => {
+              const matchesSearch = job.title.toLowerCase().includes(jobSearchTerm.toLowerCase());
+              const jobType = job.type || 'Full-Time';
+              const matchesPortal = activePortal === 'Jobs' 
+                ? jobType === 'Full-Time' 
+                : jobType === 'Internship';
+              return matchesSearch && matchesPortal;
+            })
+            .map(job => (
+            <div
+              key={job.id}
+              onClick={() => setSelectedJob(job)}
+              className={cn(
+                "w-full text-left p-4 rounded-2xl transition-all group relative cursor-pointer",
+                selectedJob?.id === job.id 
+                  ? "bg-blue-50 text-blue-700 ring-1 ring-blue-100" 
+                  : "text-neutral-600 hover:bg-neutral-50"
+              )}
+            >
+              <div className="font-bold truncate pr-6">{job.title}</div>
+              <div className="flex flex-col gap-1 mt-1">
+                <div className="flex items-center gap-2">
+                  <span className={cn(
+                    "text-[10px] font-bold px-1.5 py-0.5 rounded uppercase tracking-wider",
+                    job.type === 'Internship' ? "bg-purple-100 text-purple-700" : "bg-blue-100 text-blue-700"
+                  )}>
+                    {job.type || 'Full-Time'}
+                  </span>
+                  {job.location && (
+                    <span className="text-[10px] text-neutral-400 flex items-center gap-1">
+                      <MapPin className="w-3 h-3" />
+                      {job.location}
+                    </span>
+                  )}
+                </div>
+                {job.type === 'Internship' && (job.stipend || job.duration) && (
+                  <div className="text-[10px] text-neutral-500 flex items-center gap-2">
+                    {job.stipend && <span>{job.stipend}</span>}
+                    {job.stipend && job.duration && <span className="w-1 h-1 bg-neutral-300 rounded-full" />}
+                    {job.duration && <span>{job.duration}</span>}
+                  </div>
+                )}
+              </div>
               {view === 'hr' && (
-                <button
+                <button 
                   onClick={(e) => handleDeleteJob(e, job.id)}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 p-2 text-neutral-300 hover:text-red-500 transition-colors opacity-0 group-hover:opacity-100"
-                  title="Delete Job"
+                  className="absolute right-3 top-1/2 -translate-y-1/2 p-1.5 text-neutral-300 hover:text-red-500 opacity-0 group-hover:opacity-100 transition-all"
                 >
                   <Trash2 className="w-4 h-4" />
                 </button>
@@ -523,7 +844,7 @@ export default function App() {
             <div className="flex-1 min-w-0">
               <div className="text-sm font-bold text-neutral-900 truncate">{user.displayName || 'User'}</div>
               <div className="text-[10px] text-neutral-400 truncate uppercase tracking-wider font-semibold">
-                {view === 'hr' ? 'HR Administrator' : 'Candidate'}
+                {view === 'hr' ? 'HR Administrator' : `${activePortal === 'Jobs' ? 'Job' : 'Internship'} Candidate`}
               </div>
             </div>
           </div>
@@ -576,7 +897,6 @@ export default function App() {
                 <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
                   {/* Left Column: Job Details */}
                   <div className="lg:col-span-1 space-y-6">
-                    {/* Job Details Section */}
                     <div className="bg-white rounded-2xl border border-neutral-200 p-6 shadow-sm">
                       <h3 className="font-bold text-neutral-900 mb-4 flex items-center gap-2">
                         <FileText className="w-4 h-4 text-blue-600" />
@@ -585,8 +905,70 @@ export default function App() {
                       <div className="space-y-4">
                         <div>
                           <label className="text-xs font-bold text-neutral-400 uppercase tracking-wider">Title</label>
-                          <div className="text-neutral-700 font-bold text-lg">{selectedJob.title}</div>
+                          <div className="flex items-center gap-2">
+                            <div className="text-neutral-700 font-bold text-lg">{selectedJob.title}</div>
+                            <span className={cn(
+                              "text-[10px] font-bold px-1.5 py-0.5 rounded uppercase tracking-wider",
+                              selectedJob.type === 'Internship' ? "bg-purple-50 text-purple-600" : "bg-blue-50 text-blue-600"
+                            )}>
+                              {selectedJob.type}
+                            </span>
+                          </div>
                         </div>
+
+                        {selectedJob.location && (
+                          <div className="flex items-center gap-2 text-neutral-600">
+                            <MapPin className="w-4 h-4 text-neutral-400" />
+                            <span className="text-sm font-medium">{selectedJob.location}</span>
+                          </div>
+                        )}
+
+                        {selectedJob.type === 'Internship' && (
+                          <>
+                            <div className="grid grid-cols-2 gap-4 pt-2">
+                              {selectedJob.stipend && (
+                                <div className="bg-neutral-50 p-3 rounded-xl border border-neutral-100">
+                                  <div className="flex items-center gap-2 text-neutral-400 mb-1">
+                                    <DollarSign className="w-3 h-3" />
+                                    <span className="text-[10px] font-bold uppercase tracking-wider">Stipend</span>
+                                  </div>
+                                  <div className="text-sm font-bold text-neutral-700">{selectedJob.stipend}</div>
+                                </div>
+                              )}
+                              {selectedJob.duration && (
+                                <div className="bg-neutral-50 p-3 rounded-xl border border-neutral-100">
+                                  <div className="flex items-center gap-2 text-neutral-400 mb-1">
+                                    <Clock className="w-3 h-3" />
+                                    <span className="text-[10px] font-bold uppercase tracking-wider">Duration</span>
+                                  </div>
+                                  <div className="text-sm font-bold text-neutral-700">{selectedJob.duration}</div>
+                                </div>
+                              )}
+                            </div>
+                            {selectedJob.eligibility && (
+                              <div>
+                                <label className="text-xs font-bold text-neutral-400 uppercase tracking-wider">Eligibility</label>
+                                <div className="text-neutral-600 text-sm mt-1 flex items-center gap-2">
+                                  <GraduationCap className="w-4 h-4 text-neutral-400" />
+                                  {selectedJob.eligibility}
+                                </div>
+                              </div>
+                            )}
+                            {selectedJob.skillsRequired && selectedJob.skillsRequired.length > 0 && (
+                              <div>
+                                <label className="text-xs font-bold text-neutral-400 uppercase tracking-wider">Required Skills</label>
+                                <div className="flex flex-wrap gap-2 mt-2">
+                                  {selectedJob.skillsRequired.map(skill => (
+                                    <span key={skill} className="px-2 py-1 bg-purple-50 text-purple-600 rounded text-[10px] font-bold uppercase tracking-wider border border-purple-100">
+                                      {skill}
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+                          </>
+                        )}
+
                         <div>
                           <label className="text-xs font-bold text-neutral-400 uppercase tracking-wider">Description</label>
                           <div className="text-neutral-600 text-sm whitespace-pre-wrap mt-1 max-h-[40vh] overflow-y-auto pr-2 custom-scrollbar">
@@ -715,9 +1097,87 @@ export default function App() {
                           <p className="text-neutral-500 mb-6 font-medium">
                             You have already submitted your application for this position. Our hiring team will review your profile and contact you if there's a match.
                           </p>
-                          <div className="inline-flex items-center gap-2 px-4 py-2 bg-emerald-50 text-emerald-700 rounded-full text-sm font-bold border border-emerald-100">
+                          <div className="inline-flex items-center gap-2 px-4 py-2 bg-emerald-50 text-emerald-700 rounded-full text-sm font-bold border border-emerald-100 mb-6">
                             <FileText className="w-4 h-4" />
                             {resumes[0].fileName}
+                          </div>
+
+                          <div className="mt-8 pt-8 border-t border-neutral-100">
+                            <div className="flex flex-col items-center">
+                              <div className="w-12 h-12 bg-blue-50 rounded-2xl flex items-center justify-center mb-4">
+                                <Sparkles className="w-6 h-6 text-blue-600" />
+                              </div>
+                              <h4 className="text-xl font-bold text-neutral-900 mb-2">AI Career Coach</h4>
+                              <p className="text-neutral-500 text-sm mb-6 max-w-xs mx-auto">
+                                Based on your resume, we've identified some missing skills. Get a personalized learning path to improve your match score!
+                              </p>
+                              <button
+                                onClick={handleGetAdvice}
+                                disabled={isCoachLoading}
+                                className="flex items-center gap-2 bg-blue-600 text-white font-bold py-3 px-6 rounded-xl hover:bg-blue-700 transition-all shadow-lg shadow-blue-100 disabled:opacity-50"
+                              >
+                                {isCoachLoading ? (
+                                  <Loader2 className="w-5 h-5 animate-spin" />
+                                ) : (
+                                  <Sparkles className="w-5 h-5" />
+                                )}
+                                Get Learning Path
+                              </button>
+                            </div>
+
+                            {showCoach && careerAdvice.length > 0 && (
+                              <motion.div 
+                                initial={{ opacity: 0, y: 20 }}
+                                animate={{ opacity: 1, y: 0 }}
+                                className="mt-10 text-left space-y-6"
+                              >
+                                {careerAdvice.map((advice, idx) => (
+                                  <div key={idx} className="bg-neutral-50 rounded-2xl p-6 border border-neutral-100">
+                                    <h5 className="text-lg font-bold text-neutral-900 mb-4 flex items-center gap-2">
+                                      <BookOpen className="w-5 h-5 text-blue-600" />
+                                      Skill: {advice.skill}
+                                    </h5>
+                                    
+                                    <div className="space-y-4">
+                                      <div>
+                                        <p className="text-xs font-bold text-neutral-400 uppercase tracking-wider mb-2">Learning Steps</p>
+                                        <div className="space-y-2">
+                                          {advice.learningSteps.map((step, sIdx) => (
+                                            <div key={sIdx} className="flex gap-3 items-start">
+                                              <div className="w-5 h-5 rounded-full bg-blue-100 text-blue-600 text-[10px] font-bold flex items-center justify-center shrink-0 mt-0.5">
+                                                {sIdx + 1}
+                                              </div>
+                                              <p className="text-sm text-neutral-600">{step}</p>
+                                            </div>
+                                          ))}
+                                        </div>
+                                      </div>
+
+                                      <div className="grid grid-cols-2 gap-4">
+                                        <div>
+                                          <p className="text-xs font-bold text-neutral-400 uppercase tracking-wider mb-2">Resources</p>
+                                          <div className="space-y-1">
+                                            {advice.resources.map((res, rIdx) => (
+                                              <div key={rIdx} className="flex items-center gap-2 text-blue-600 text-xs hover:underline cursor-pointer">
+                                                <Youtube className="w-3 h-3" />
+                                                <span className="truncate">{res}</span>
+                                              </div>
+                                            ))}
+                                          </div>
+                                        </div>
+                                        <div>
+                                          <p className="text-xs font-bold text-neutral-400 uppercase tracking-wider mb-2">Est. Time</p>
+                                          <div className="flex items-center gap-2 text-neutral-600 text-xs">
+                                            <Clock className="w-3 h-3" />
+                                            {advice.estimatedTime}
+                                          </div>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  </div>
+                                ))}
+                              </motion.div>
+                            )}
                           </div>
                         </div>
                       ) : (
@@ -759,45 +1219,151 @@ export default function App() {
           </>
         ) : (
           <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
-            <div className="w-20 h-20 bg-blue-50 rounded-3xl flex items-center justify-center mb-6">
-              <Plus className="text-blue-600 w-10 h-10" />
+            <div className={cn(
+              "w-20 h-20 rounded-3xl flex items-center justify-center mb-6",
+              activePortal === 'Jobs' ? "bg-blue-50" : "bg-purple-50"
+            )}>
+              {activePortal === 'Jobs' ? (
+                <FileText className="text-blue-600 w-10 h-10" />
+              ) : (
+                <Clock className="text-purple-600 w-10 h-10" />
+              )}
             </div>
-            <h2 className="text-2xl font-bold text-neutral-900">Select or Create a Job</h2>
+            <h2 className="text-2xl font-bold text-neutral-900">
+              {activePortal === 'Jobs' ? 'Select or Create a Job' : 'Select or Create an Internship'}
+            </h2>
             <p className="text-neutral-500 max-w-md mt-2">
-              To start screening, select an existing job description from the sidebar or create a new one to match resumes against.
+              {activePortal === 'Jobs' 
+                ? "To start screening, select an existing job description from the sidebar or create a new one to match resumes against."
+                : "To start screening, select an existing internship description from the sidebar or create a new one to match resumes against."
+              }
             </p>
           </div>
         )}
       </main>
 
-      {/* Add Job Modal */}
+      {/* Modals */}
       <AnimatePresence>
         {isAddingJob && (
-          <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="fixed inset-0 bg-neutral-900/40 backdrop-blur-sm z-50 flex items-center justify-center p-4">
             <motion.div 
-              initial={{ opacity: 0, scale: 0.95 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.95 }}
-              className="bg-white rounded-3xl shadow-2xl max-w-2xl w-full p-8"
+              initial={{ opacity: 0, scale: 0.95, y: 20 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 20 }}
+              className="bg-white rounded-3xl shadow-2xl w-full max-w-xl max-h-[90vh] flex flex-col overflow-hidden"
             >
-              <div className="flex items-center justify-between mb-6">
-                <h3 className="text-2xl font-bold text-neutral-900">New Job Description</h3>
-                <button onClick={() => setIsAddingJob(false)} className="text-neutral-400 hover:text-neutral-600">
+              <div className="p-6 border-b border-neutral-100 flex items-center justify-between bg-neutral-50/50 flex-shrink-0">
+                <div>
+                  <h2 className="text-2xl font-bold text-neutral-900">
+                    {activePortal === 'Jobs' ? 'New Job Description' : 'New Internship Description'}
+                  </h2>
+                  <p className="text-neutral-500 text-sm">
+                    {activePortal === 'Jobs' ? 'Define the role you\'re hiring for' : 'Define the internship opportunity'}
+                  </p>
+                </div>
+                <button 
+                  onClick={() => setIsAddingJob(false)}
+                  className="p-2 hover:bg-white rounded-xl transition-all text-neutral-400 hover:text-neutral-900 shadow-sm"
+                >
                   <Plus className="w-6 h-6 rotate-45" />
                 </button>
               </div>
-              <form onSubmit={handleAddJob} className="space-y-6">
-                <div>
-                  <label className="block text-sm font-bold text-neutral-700 mb-2">Job Title</label>
-                  <input 
-                    required
-                    type="text" 
-                    placeholder="e.g. Senior Frontend Engineer"
-                    value={newJob.title}
-                    onChange={e => setNewJob({ ...newJob, title: e.target.value })}
-                    className="w-full px-4 py-3 bg-neutral-50 border border-neutral-200 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all"
-                  />
+              <form onSubmit={handleAddJob} className="p-6 space-y-6 overflow-y-auto flex-1 custom-scrollbar">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                  <div>
+                    <label className="block text-sm font-bold text-neutral-700 mb-2">Job Title</label>
+                    <input 
+                      required
+                      type="text" 
+                      placeholder="e.g. Senior Frontend Engineer"
+                      value={newJob.title}
+                      onChange={e => setNewJob({ ...newJob, title: e.target.value })}
+                      className="w-full px-4 py-3 bg-neutral-50 border border-neutral-200 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-sm font-bold text-neutral-700 mb-2">Location</label>
+                    <input 
+                      type="text" 
+                      placeholder="e.g. Remote, New York, NY"
+                      value={newJob.location}
+                      onChange={e => setNewJob({ ...newJob, location: e.target.value })}
+                      className="w-full px-4 py-3 bg-neutral-50 border border-neutral-200 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all"
+                    />
+                  </div>
                 </div>
+
+                <div>
+                  <label className="block text-sm font-bold text-neutral-700 mb-2">Role Type</label>
+                  <div className="flex gap-4">
+                    {['Full-Time', 'Internship'].map((type) => (
+                      <label key={type} className="flex-1">
+                        <input
+                          type="radio"
+                          name="jobType"
+                          value={type}
+                          checked={newJob.type === type}
+                          onChange={(e) => setNewJob({ ...newJob, type: e.target.value as any })}
+                          className="sr-only peer"
+                        />
+                        <div className="text-center py-3 px-4 rounded-xl border-2 border-neutral-100 text-neutral-600 font-bold cursor-pointer peer-checked:border-blue-600 peer-checked:text-blue-600 peer-checked:bg-blue-50 transition-all">
+                          {type}
+                        </div>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+
+                {newJob.type === 'Internship' && (
+                  <motion.div 
+                    initial={{ opacity: 0, height: 0 }}
+                    animate={{ opacity: 1, height: 'auto' }}
+                    className="space-y-6"
+                  >
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                      <div>
+                        <label className="block text-sm font-bold text-neutral-700 mb-2">Stipend (Monthly)</label>
+                        <input 
+                          type="text" 
+                          placeholder="e.g. $2,000 / month"
+                          value={newJob.stipend}
+                          onChange={e => setNewJob({ ...newJob, stipend: e.target.value })}
+                          className="w-full px-4 py-3 bg-neutral-50 border border-neutral-200 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-sm font-bold text-neutral-700 mb-2">Duration</label>
+                        <input 
+                          type="text" 
+                          placeholder="e.g. 6 Months"
+                          value={newJob.duration}
+                          onChange={e => setNewJob({ ...newJob, duration: e.target.value })}
+                          className="w-full px-4 py-3 bg-neutral-50 border border-neutral-200 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-sm font-bold text-neutral-700 mb-2">Eligibility Criteria</label>
+                      <input 
+                        type="text" 
+                        placeholder="e.g. Final year students, Recent graduates"
+                        value={newJob.eligibility}
+                        onChange={e => setNewJob({ ...newJob, eligibility: e.target.value })}
+                        className="w-full px-4 py-3 bg-neutral-50 border border-neutral-200 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-sm font-bold text-neutral-700 mb-2">Required Skills (comma separated)</label>
+                      <input 
+                        type="text" 
+                        placeholder="e.g. React, Node.js, TypeScript"
+                        value={newJob.skillsRequired?.join(', ')}
+                        onChange={e => setNewJob({ ...newJob, skillsRequired: e.target.value.split(',').map(s => s.trim()).filter(Boolean) })}
+                        className="w-full px-4 py-3 bg-neutral-50 border border-neutral-200 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all"
+                      />
+                    </div>
+                  </motion.div>
+                )}
                 <div>
                   <label className="block text-sm font-bold text-neutral-700 mb-2">Job Description</label>
                   <textarea 
@@ -828,100 +1394,84 @@ export default function App() {
             </motion.div>
           </div>
         )}
-      </AnimatePresence>
 
-      {/* Common Upload Modal */}
-      <AnimatePresence>
         {isCommonUploadOpen && (
-          <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="fixed inset-0 bg-neutral-900/40 backdrop-blur-sm z-50 flex items-center justify-center p-4">
             <motion.div 
-              initial={{ opacity: 0, scale: 0.95 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.95 }}
-              className="bg-white rounded-3xl shadow-2xl max-w-2xl w-full p-8"
+              initial={{ opacity: 0, scale: 0.95, y: 20 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 20 }}
+              className="bg-white rounded-3xl shadow-2xl w-full max-w-xl max-h-[90vh] flex flex-col overflow-hidden"
             >
-              <div className="flex items-center justify-between mb-6">
-                <h3 className="text-2xl font-bold text-neutral-900">Resume Upload</h3>
-                <button onClick={() => setIsCommonUploadOpen(false)} className="text-neutral-400 hover:text-neutral-600">
+              <div className="p-6 border-b border-neutral-100 flex items-center justify-between bg-neutral-50/50 flex-shrink-0">
+                <div>
+                  <h2 className="text-2xl font-bold text-neutral-900">
+                    {activePortal === 'Jobs' ? 'Job Resume Upload' : 'Internship Resume Upload'}
+                  </h2>
+                  <p className="text-neutral-500 text-sm">
+                    {activePortal === 'Jobs' ? 'Upload multiple resumes for a specific role' : 'Upload multiple resumes for an internship role'}
+                  </p>
+                </div>
+                <button 
+                  onClick={() => setIsCommonUploadOpen(false)}
+                  className="p-2 hover:bg-white rounded-xl transition-all text-neutral-400 hover:text-neutral-900 shadow-sm"
+                >
                   <Plus className="w-6 h-6 rotate-45" />
                 </button>
               </div>
-              
-              <div className="space-y-6">
+              <div className="p-6 space-y-6 overflow-y-auto flex-1 custom-scrollbar">
                 <div>
-                  <label className="block text-sm font-bold text-neutral-700 mb-2">Select Target Job</label>
+                  <label className="block text-sm font-bold text-neutral-700 mb-2">Select Job Role</label>
                   <select 
                     value={commonUploadJobId}
                     onChange={(e) => setCommonUploadJobId(e.target.value)}
-                    className="w-full px-4 py-3 bg-neutral-50 border border-neutral-200 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all"
+                    className="w-full px-4 py-3 bg-neutral-50 border border-neutral-200 rounded-xl focus:ring-2 focus:ring-blue-500 transition-all"
                   >
-                    <option value="">-- Select a Job --</option>
-                    {jobs.map(job => (
-                      <option key={job.id} value={job.id}>{job.title}</option>
-                    ))}
+                    <option value="">Choose a job description...</option>
+                    {jobs
+                      .filter(job => {
+                        const jobType = job.type || 'Full-Time';
+                        return activePortal === 'Jobs' ? jobType === 'Full-Time' : jobType === 'Internship';
+                      })
+                      .map(job => (
+                        <option key={job.id} value={job.id}>{job.title}</option>
+                      ))}
                   </select>
                 </div>
 
                 <div 
-                  {...useDropzone({
-                    onDrop: async (files) => {
-                      const targetJob = jobs.find(j => j.id === commonUploadJobId);
-                      if (!targetJob) {
-                        toast.error('Please select a job first');
-                        return;
-                      }
-                      
-                      setIsUploading(true);
-                      const uploadToast = toast.loading(`Processing ${files.length} resumes...`);
-                      try {
-                        for (const file of files) {
-                          const text = await extractText(file);
-                          const analysis = await analyzeResume(text, targetJob.description);
-                          await addDoc(collection(db, 'resumes'), {
-                            ...analysis,
-                            fileName: file.name,
-                            jobId: targetJob.id,
-                            createdAt: Timestamp.now(),
-                            createdBy: user?.uid || 'anonymous'
-                          });
-                        }
-                        toast.success('All resumes processed successfully', { id: uploadToast });
-                        setIsCommonUploadOpen(false);
-                      } catch (error: any) {
-                        toast.error(error.message || 'Failed to process resumes', { id: uploadToast });
-                      } finally {
-                        setIsUploading(false);
-                      }
-                    },
-                    accept: {
-                      'application/pdf': ['.pdf'],
-                      'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx']
-                    },
-                    disabled: isUploading || !commonUploadJobId
-                  }).getRootProps()}
+                  {...getCommonRootProps()} 
                   className={cn(
-                    "border-2 border-dashed rounded-2xl p-12 text-center transition-all cursor-pointer flex flex-col items-center justify-center gap-4",
-                    !commonUploadJobId ? "opacity-40 cursor-not-allowed bg-neutral-50 border-neutral-200" : "border-blue-200 hover:border-blue-400 hover:bg-blue-50",
-                    isUploading && "opacity-50 cursor-not-allowed"
+                    "border-2 border-dashed rounded-2xl p-12 transition-all cursor-pointer flex flex-col items-center justify-center gap-4",
+                    isCommonDragActive ? "border-blue-500 bg-blue-50" : "border-neutral-200 hover:border-blue-400 hover:bg-neutral-50",
+                    (isUploading || !commonUploadJobId) && "opacity-50 cursor-not-allowed"
                   )}
                 >
-                  <input {...useDropzone({ onDrop: () => {} }).getInputProps()} />
-                  <div className="w-16 h-16 bg-blue-100 rounded-full flex items-center justify-center">
-                    {isUploading ? (
-                      <Loader2 className="w-8 h-8 text-blue-600 animate-spin" />
-                    ) : (
-                      <Upload className="w-8 h-8 text-blue-600" />
-                    )}
-                  </div>
-                  <div>
-                    <h4 className="font-bold text-neutral-900">
-                      {commonUploadJobId ? 'Ready to Upload' : 'Select a Job First'}
-                    </h4>
-                    <p className="text-sm text-neutral-500 mt-1">
-                      {commonUploadJobId ? 'Drag and drop resumes here' : 'You must choose which role these resumes are for'}
-                    </p>
-                  </div>
+                  <input {...getCommonInputProps()} />
+                  {isUploading ? (
+                    <div className="flex flex-col items-center gap-4">
+                      <Loader2 className="w-10 h-10 text-blue-600 animate-spin" />
+                      <p className="text-blue-600 font-semibold">Processing resumes...</p>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="w-12 h-12 bg-blue-50 rounded-xl flex items-center justify-center">
+                        <Upload className="w-6 h-6 text-blue-600" />
+                      </div>
+                      <div className="text-center">
+                        <p className="text-neutral-600 font-medium">Click to upload or drag and drop</p>
+                        <p className="text-xs text-neutral-400 mt-1">PDF or DOCX (Max 10MB per file)</p>
+                      </div>
+                    </>
+                  )}
                 </div>
+
+                {!commonUploadJobId && (
+                  <div className="flex items-center gap-2 text-amber-600 bg-amber-50 p-3 rounded-lg text-sm font-medium">
+                    <AlertCircle className="w-4 h-4" />
+                    Please select a job role before uploading resumes.
+                  </div>
+                )}
               </div>
             </motion.div>
           </div>

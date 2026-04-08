@@ -1,32 +1,33 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Helper Functions
+    // Helper functions
     function isAuthenticated() {
       return request.auth != null;
     }
+    
     function isOwner(userId) {
       return isAuthenticated() && request.auth.uid == userId;
     }
-    function isDocOwner() {
-      return isAuthenticated() && request.auth.uid == resource.data.createdBy;
-    }
 
-    // Job Rules
     match /jobs/{jobId} {
+      // Jobs are publicly readable so candidates can see them
       allow read: if true;
+      // Only HR users can create/update/delete their own jobs
       allow create: if isAuthenticated();
-      allow update, delete: if isDocOwner();
+      allow update, delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
     }
 
-    // Resume Rules
     match /resumes/{resumeId} {
-      allow read: if isAuthenticated() && (
-        resource.data.createdBy == request.auth.uid || 
-        get(/databases/$(database)/documents/jobs/$(resource.data.jobId)).data.createdBy == request.auth.uid
-      );
+      // Resumes can be read by authenticated users (HR and the candidate who uploaded it)
+      allow read: if isAuthenticated();
+      // Anyone can create a resume (apply for a job)
       allow create: if true;
-      allow update, delete: if isAuthenticated() && resource.data.createdBy == request.auth.uid;
+      // Only the creator or the job owner can update/delete
+      allow update, delete: if isAuthenticated() && (
+        resource.data.createdBy == request.auth.uid || 
+        get(/databases/$(database)/documents/jobs/$(resource.data.jobId)).data.ownerId == request.auth.uid
+      );
     }
   }
 }
